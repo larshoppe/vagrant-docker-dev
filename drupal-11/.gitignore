@@ -1,0 +1,7 @@
+/httpdocs
+/.ssh
+/.vagrant
+/docker/.env
+/sync_stage
+/vagrantconfig.yaml
+*-VBoxHeadless-*.log
