@@ -1,0 +1,148 @@
+require "yaml"
+
+# Load up our vagrant config files -- vagrantconfig.yaml first
+_yaml = YAML.load(File.open(File.join(File.dirname(__FILE__),
+                    "vagrantconfig.yaml"), File::RDONLY).read)
+
+# Compose-Override aus network.ports der vagrantconfig.yaml:
+# Die forwarded_ports gelten nur für localhost:<host-port>. Damit auch
+# <hostname>:<host-port> (Private-Network-IP, an der NAT-Weiterleitung vorbei)
+# funktioniert, wird der Host-Port in der VM zusätzlich auf denselben
+# Container-Port veröffentlicht wie der Guest-Port. docker-compose.yml bleibt
+# dabei unverändert.
+_compose = YAML.load(File.read(File.join(File.dirname(__FILE__),
+                     "docker", "docker-compose.yml")))
+_compose_ports = {}   # veröffentlichter Port => [Service, Container-Port]
+(_compose['services'] || {}).each do |_name, _service|
+  (_service['ports'] || []).each do |_port|
+    # YAML liest unquotierte Angaben wie 8080:22 als Sexagesimalzahl
+    _port = _port.divmod(60).join(':') if _port.is_a?(Integer)
+    next unless _port.is_a?(String)
+    _parts = _port.split(':')
+    next if _parts.length < 2
+    _compose_ports[_parts[-2]] = [_name, _parts[-1]]
+  end
+end
+_override = {}
+_yaml['network']['ports'].each do |_guest, _host|
+  next if _compose_ports.key?(_host.to_s)
+  _name, _target = _compose_ports[_guest.to_s]
+  next if _name.nil?
+  ((_override[_name] ||= {})['ports'] ||= []) << "#{_host}:#{_target}"
+end
+_compose_override_file = "/home/vagrant/docker-compose.override.yml"
+_compose_files = "-f /vagrant/docker/docker-compose.yml"
+_compose_files += " -f #{_compose_override_file}" unless _override.empty?
+
+
+# All Vagrant configuration is done below. The "2" in Vagrant.configure
+# configures the configuration version (we support older styles for
+# backwards compatibility). Please don't change it unless you know what
+# you're doing.
+Vagrant.configure("2") do |config|
+  # The most common configuration options are documented and commented below.
+  # For a complete reference, please see the online documentation at
+  # https://docs.vagrantup.com.
+
+  # Every Vagrant development environment requires a box. You can search for
+  # boxes at https://vagrantcloud.com/search.
+  config.vm.box = "bento/debian-13"
+  config.vm.provision :shell, path: "bootstrap.sh"
+
+
+  # optional network.host_ip (z. B. "127.0.0.1"): Weiterleitungen nur an diese Adresse binden statt an 0.0.0.0
+  _yaml['network']['ports'].each do |key, value|
+    if _yaml['network']['host_ip']
+      config.vm.network "forwarded_port", guest: key, host: value, host_ip: _yaml['network']['host_ip']
+    else
+      config.vm.network "forwarded_port", guest: key, host: value
+    end
+  end
+
+  config.vm.network "private_network", ip: _yaml['network']['ip'], hostname: true
+
+  config.vm.hostname = _yaml['network']['hostname']
+  config.hostmanager.enabled = true
+  config.hostmanager.manage_host = _yaml['network'].fetch('manage_host', true)
+  config.hostmanager.ignore_private_ip = false
+  config.hostmanager.include_offline = true
+
+  #if network slow increase timeout
+  config.vm.boot_timeout = 1800
+  
+  config.vm.provider "virtualbox" do |v|
+   #https://serverfault.com/questions/495914/vagrant-slow-internet-connection-in-guest
+   v.customize ["modifyvm", :id, "--natdnshostresolver1", "on"]
+   v.customize ["modifyvm", :id, "--natdnsproxy1", "on"]
+   #https://superuser.com/questions/850357/how-to-fix-extremely-slow-virtualbox-network-download-speed/850389#850389
+   v.customize ["modifyvm", :id, "--nictype1", "virtio"]
+   #increase memory if needed - check also virtualbox settings, perhaps limited
+   # optional in vagrantconfig.yaml: vm: { memory: 2048, cpus: 2 } (sonst 4096 / 4)
+   v.memory = _yaml.dig('vm', 'memory') || "4096"
+   #increase cpus - check also virtualbox settings, perhaps limited
+   v.cpus = _yaml.dig('vm', 'cpus') || 4
+  end
+  
+  #vb guest edition wird nur benötigt für Tastatur, Maus und Bildschirmoptimierung
+  if Vagrant.has_plugin? "vagrant-vbguest"
+    config.vbguest.no_install  = true
+  end
+  
+  config.vm.synced_folder "httpdocs", "/vagrant_data"
+  config.vm.synced_folder "docker", "/docker"
+  config.vm.provision :docker
+  # Benannt, damit er einzeln laufen kann: vagrant provision --provision-with compose
+  config.vm.provision "compose", type: "shell", inline: <<-SHELL
+  set -e
+
+  # Override mit den zusätzlichen Ports aus vagrantconfig.yaml (siehe oben)
+  rm -f #{_compose_override_file}
+  if [ -n "#{_override.empty? ? '' : '1'}" ]; then
+    cat > #{_compose_override_file} <<'COMPOSE_OVERRIDE'
+#{{ 'services' => _override }.to_yaml}
+COMPOSE_OVERRIDE
+  fi
+
+  # (optional) alte Compose-Binaries entfernen, falls vorhanden
+  rm -f /usr/local/bin/docker-compose /usr/local/bin/docker-compose-* || true
+
+  apt-get update -y
+  apt-get install -y docker-compose-plugin
+
+  # compose v2 check
+  docker compose version
+
+  # dein compose file starten
+  docker compose #{_compose_files} up -d
+SHELL
+
+
+  if File.directory?(".ssh")
+    Dir.entries(".ssh").each do |filename|
+      if File.file?(".ssh/" + filename)
+        if filename == "config"
+          config.vm.provision "file", source: ".ssh/config", destination: "~/.ssh/config"
+        else
+          config.vm.provision "file", source: ".ssh/" + filename, destination: "~/.ssh/" + filename
+          config.vm.provision "shell" do |s|
+            ssh_pub_key = ""
+            if File.file?(".ssh/" + filename + ".pub")
+              ssh_pub_key = File.readlines(".ssh/" + filename + ".pub").first.strip
+            end
+            s.inline = <<-SHELL
+              if grep -sq "#{ssh_pub_key}" /home/vagrant/.ssh/authorized_keys; then
+                echo "SSH keys already provisioned."
+                exit 0;
+              fi
+              echo "SSH key provisioning."
+              echo #{ssh_pub_key} >> /home/vagrant/.ssh/authorized_keys
+              exit 0
+            SHELL
+           end
+        end
+      end
+    end
+  else
+    puts "No ssh keys are present"
+  end
+end

@@ -1,0 +1,13 @@
+#!/bin/bash
+
+rsync -av -O --no-perms --links --progress --delete \
+ --exclude ".vagrant" \
+ --exclude ".git" \
+ --exclude ".ssh" \
+ --exclude=".docs" \
+ --exclude="vagrantconfig.yaml" \
+ --exclude="sync_stage" . TO_STAGE
+
+
+
+
