@@ -1,0 +1,51 @@
+services:
+  web:
+    container_name: php_apache
+    image: vs-php-apache:8.6
+    ports:
+      - 8080:80/tcp
+      - 4443:443/tcp
+    volumes:
+      - /vagrant_data:/var/www/html:rw
+    build:
+      context: /docker
+      dockerfile: Dockerfile
+    restart: always
+    depends_on:
+      - mysql
+
+  mysql:
+    container_name: php_mysql
+    # 9.7 = aktuelles LTS (latest/26.x sind Innovation-Releases mit kurzem Support).
+    # Ab MySQL 9 gibt es mysql_native_password nicht mehr, Standard ist caching_sha2_password.
+    image: mysql:9.7
+    command:
+      - '--skip-log-bin'
+    restart: always
+    ports:
+      - 8083:3306
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: db
+    volumes:
+      - dbdata:/var/lib/mysql
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+
+  phpmyadmin:
+    container_name: phpmyadmin
+    image: phpmyadmin:latest
+    restart: always
+    ports:
+      - 8086:80
+    environment:
+      - PMA_ARBITRARY=1
+      - PMA_HOST=mysql
+      - UPLOAD_LIMIT=300M
+    depends_on:
+      - mysql
+
+volumes:
+  dbdata:
