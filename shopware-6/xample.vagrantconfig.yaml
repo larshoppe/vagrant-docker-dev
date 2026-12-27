@@ -1,0 +1,6 @@
+network:
+  ip: 192.168.56.XX
+  hostname: HOSTNAME.vs
+  ports:
+    8080: 8080
+    8086: 8086
